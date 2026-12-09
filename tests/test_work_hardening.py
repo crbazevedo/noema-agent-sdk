@@ -21,7 +21,6 @@ from noema import (
     WorkOrder,
     WorkProjection,
 )
-
 from noema.store import ConcurrentAppendError
 
 NOW = datetime(2026, 8, 31, 15, 0, tzinfo=UTC)
