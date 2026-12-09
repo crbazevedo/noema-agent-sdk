@@ -1275,13 +1275,12 @@ class DurableWorkCoordinator:
             self.information_projection.rebuild(history)
 
     async def _emit(self, event: Event) -> Event:
-        stored = await self.kernel.emit(event)
-        if replace(stored, sequence=None) != event:
-            raise ValueError(f"canonical event id conflict: {event.id}")
-        self.projection.apply(stored)
-        if self.information_projection is not None:
-            self.information_projection.apply(stored)
-        return stored
+        # Commands are based on the cut loaded by their caller. A conflicting
+        # append requires the caller to rebuild/reconsider, not blind replay.
+        return await self._emit_if_head(
+            event,
+            expected_head_sequence=self.projection.event_cursor,
+        )
 
     async def _emit_if_head(
         self,
@@ -1289,15 +1288,36 @@ class DurableWorkCoordinator:
         *,
         expected_head_sequence: int,
     ) -> Event:
+        # Validate a disposable projection before committing. The CAS closes
+        # the gap between validation and append; rejection cannot poison replay.
+        history = await self.kernel.history()
+        head = history[-1].sequence or 0 if history else 0
+        existing = next((value for value in history if value.id == event.id), None)
+        if existing is not None:
+            if replace(existing, sequence=None) != event:
+                raise ValueError(f"canonical event id conflict: {event.id}")
+            await self._reload()
+            return existing
+        if head != expected_head_sequence:
+            raise ConcurrentAppendError(
+                expected_head_sequence=expected_head_sequence,
+                actual_head_sequence=head,
+            )
+        candidate = event.with_sequence(head + 1)
+        work = WorkProjection()
+        work.rebuild(history)
+        work.apply(candidate)
+        if self.information_projection is not None:
+            information = InformationGovernanceProjection()
+            information.rebuild(history)
+            information.apply(candidate)
         stored = await self.kernel.emit_if_head(
             event,
             expected_head_sequence=expected_head_sequence,
         )
         if replace(stored, sequence=None) != event:
             raise ValueError(f"canonical event id conflict: {event.id}")
-        self.projection.apply(stored)
-        if self.information_projection is not None:
-            self.information_projection.apply(stored)
+        await self._reload()
         return stored
 
     async def _append_graph_if_head(
@@ -1306,13 +1326,7 @@ class DurableWorkCoordinator:
         *,
         expected_head_sequence: int,
     ) -> Event:
-        stored = await self.kernel.emit_if_head(
+        return await self._emit_if_head(
             event,
             expected_head_sequence=expected_head_sequence,
         )
-        if replace(stored, sequence=None) != event:
-            raise ValueError(f"canonical event id conflict: {event.id}")
-        self.projection.apply(stored)
-        if self.information_projection is not None:
-            self.information_projection.apply(stored)
-        return stored
