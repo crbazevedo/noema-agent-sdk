@@ -1,0 +1,7 @@
+# Work coordinator admission atomicity — candidate correction
+
+Real counterexample: Praxis integration run https://github.com/crbazevedo/carlos-os/actions/runs/48417995946/job/148711227281 at SDK 621be5a8a0823c1a02c893edc69967f552e0895d. In an invalidated graph the completion was rejected with ValueError, but canonical history grew from 9 to 10 events and WorkProjection replay failed. Positive lease recovery, fencing and identical real inventory output passed.
+
+Expected invariant: rejected work transitions do not append a canonical transition. Validate a disposable WorkProjection (and information projection if configured) from the exact observed cut, then use store compare-and-swap. Preserve same-ID idempotence. On a competing append, fail closed; caller must reload/reconsider (existing graph-admission retry remains). Do not auto-replay a stale completion. This fix is scoped to coordinator commands; direct arbitrary kernel writes, all domain projectors, physical worker cancellation, authenticated actors, and historical repair are out of scope.
+
+Acceptance: reproduce original probe unchanged against this candidate; verify invariant under invalidation and a deterministic intervening-event race; preserve existing work/authority contract tests and CI. Independent review before promotion. No main or production changes. This candidate is not a demonstrated fix until executable evidence arrives.
