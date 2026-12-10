@@ -21,6 +21,7 @@ from noema import (
     WorkOrder,
     WorkProjection,
 )
+from noema.store import ConcurrentAppendError
 
 NOW = datetime(2026, 8, 31, 15, 0, tzinfo=UTC)
 
@@ -440,6 +441,135 @@ class DurableWorkHardeningTests(unittest.IsolatedAsyncioTestCase):
         leases = await coordinator.assign_ready(order.work_order_id)
         self.assertEqual(tuple(lease.graph_id for lease in leases), (graph.graph_id,))
         await kernel.stop()
+
+
+
+class CompletionAppendBarrierKernel(NoemaKernel):
+    """Pause a completion after validation but before the store CAS."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.completion_ready = asyncio.Event()
+        self.release_completion = asyncio.Event()
+
+    async def emit_if_head(
+        self,
+        event: Event,
+        *,
+        expected_head_sequence: int,
+    ) -> Event:
+        if event.type == "work.node_completed":
+            self.completion_ready.set()
+            await self.release_completion.wait()
+        return await super().emit_if_head(
+            event, expected_head_sequence=expected_head_sequence
+        )
+
+
+class WorkAdmissionAtomicityTests(unittest.IsolatedAsyncioTestCase):
+    async def test_invalidated_completion_does_not_append_or_poison_replay(self) -> None:
+        kernel = NoemaKernel()
+        await kernel.start()
+        self.addAsyncCleanup(kernel.stop)
+        clock = MutableClock(NOW)
+        coordinator = DurableWorkCoordinator(kernel, planner=fake_planner(clock), clock=clock)
+        order = work_order()
+        await coordinator.record_work_order(order)
+        await record_capability(
+            coordinator,
+            presence_valid_until=NOW + timedelta(days=1),
+            basis=CompetenceBasis.SEEDED,
+        )
+        await coordinator.plan(order.work_order_id)
+        lease, = await coordinator.assign_ready(order.work_order_id)
+        clock.value += timedelta(seconds=1)
+        trigger = await kernel.emit(
+            Event(
+                type="situation.release_constraints_changed",
+                source="test:world",
+                timestamp=clock.value,
+            )
+        )
+        await coordinator.invalidate_for(trigger, reason="premise changed")
+        before = await kernel.history()
+        with self.assertRaisesRegex(ValueError, "invalidated graph"):
+            await coordinator.complete(
+                lease.lease_id,
+                fencing_token=lease.fencing_token,
+                artifact_refs=("artifact:invalidated",),
+            )
+        self.assertEqual(await kernel.history(), before)
+        replay = WorkProjection()
+        replay.rebuild(await kernel.history())
+        self.assertEqual(replay.completions, ())
+        self.assertTrue((await coordinator.frontier(order.work_order_id)).invalidated)
+
+    async def test_invalidation_between_validation_and_append_cannot_poison_log(self) -> None:
+        kernel = CompletionAppendBarrierKernel()
+        await kernel.start()
+        self.addAsyncCleanup(kernel.stop)
+        clock = MutableClock(NOW)
+        coordinator = DurableWorkCoordinator(kernel, planner=fake_planner(clock), clock=clock)
+        order = work_order()
+        await coordinator.record_work_order(order)
+        await record_capability(
+            coordinator,
+            presence_valid_until=NOW + timedelta(days=1),
+            basis=CompetenceBasis.SEEDED,
+        )
+        await coordinator.plan(order.work_order_id)
+        lease, = await coordinator.assign_ready(order.work_order_id)
+        completing = asyncio.create_task(
+            coordinator.complete(
+                lease.lease_id,
+                fencing_token=lease.fencing_token,
+                artifact_refs=("artifact:race",),
+            )
+        )
+        try:
+            await asyncio.wait_for(kernel.completion_ready.wait(), timeout=5)
+            clock.value += timedelta(seconds=1)
+            other = DurableWorkCoordinator(kernel, planner=fake_planner(clock), clock=clock)
+            trigger = await kernel.emit(
+                Event(
+                    type="situation.release_constraints_changed",
+                    source="test:world",
+                    timestamp=clock.value,
+                )
+            )
+            await other.invalidate_for(trigger, reason="premise changed during completion")
+            before = await kernel.history()
+            kernel.release_completion.set()
+            with self.assertRaises(ConcurrentAppendError):
+                await completing
+            self.assertEqual(await kernel.history(), before)
+            replay = WorkProjection()
+            replay.rebuild(before)
+            self.assertEqual(replay.completions, ())
+            with self.assertRaisesRegex(ValueError, "invalidated graph"):
+                await coordinator.complete(
+                    lease.lease_id,
+                    fencing_token=lease.fencing_token,
+                    artifact_refs=("artifact:race",),
+                )
+            self.assertEqual(await kernel.history(), before)
+        finally:
+            kernel.release_completion.set()
+            if not completing.done():
+                completing.cancel()
+                await asyncio.gather(completing, return_exceptions=True)
+
+    async def test_duplicate_order_is_idempotent(self) -> None:
+        kernel = NoemaKernel()
+        await kernel.start()
+        self.addAsyncCleanup(kernel.stop)
+        clock = MutableClock(NOW)
+        coordinator = DurableWorkCoordinator(kernel, planner=fake_planner(clock), clock=clock)
+        order = work_order()
+        self.assertEqual(await coordinator.record_work_order(order), order)
+        before = await kernel.history()
+        self.assertEqual(await coordinator.record_work_order(order), order)
+        self.assertEqual(await kernel.history(), before)
 
 
 if __name__ == "__main__":
